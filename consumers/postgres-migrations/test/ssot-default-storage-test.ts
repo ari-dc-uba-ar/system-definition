@@ -4,6 +4,20 @@ import {decodeSqlSsot, projectSsotSchema} from "../src/sql-mapping";
 import {generateCreate} from "../src/generate-create";
 import {captureMigrationState, jsonBytes, readStateBytes, stateReference} from "../src/migration-store";
 import {snapshot, mapping} from "./fixtures/key-storage-fixture";
+import type {PostgresColumnStorageDef} from "../src/postgres-storage";
+
+type IsAssignable<A, B> = [A] extends [B] ? true : false;
+type Expect<T extends true> = T;
+type Shape = {
+    typeModifiers?: readonly number[] | null;
+    identity?: "byDefault" | "always" | null;
+    defaultExpression?: string | null;
+};
+const typeContracts: [
+    Expect<IsAssignable<PostgresColumnStorageDef, Shape>>,
+    Expect<IsAssignable<Shape, PostgresColumnStorageDef>>,
+    Expect<IsAssignable<{defaultExpression: number}, PostgresColumnStorageDef> extends false ? true : false>,
+] = [true, true, true];
 
 const postgresMapping = {...mapping, text: sqlTypes.varchar};
 const expression = "''::character varying";
@@ -18,6 +32,7 @@ function value<T>(result: ValidationResult<T>): T {
 
 describe("typed PostgreSQL column defaults", () => {
     it("carries a physical default into the ordinary schema and CREATE SQL", () => {
+        assert.ok(typeContracts.every(Boolean));
         const schema = value(projectSsotSchema(value(decodeSqlSsot(snapshot, postgresMapping, storage(expression))), "public"));
         const slug = schema.objects.find(object => object.kind === "column" && object.identity.name === "slug");
         assert.ok(slug?.kind === "column");
@@ -45,7 +60,7 @@ describe("typed PostgreSQL column defaults", () => {
 
     it("accepts a single SQL value expression and rejects malformed or contradictory definitions", () => {
         value(decodeSqlSsot(snapshot, postgresMapping, storage("lower('A;B')")));
-        for (const invalid of ["", "   ", 5, ")", "''; SELECT 1"]) {
+        for (const invalid of ["", "   ", 5, ")", "''; SELECT 1", "1 UNIQUE", "1, 2", "1 NOT NULL", "1 -- tail"]) {
             assert.equal(decodeSqlSsot(snapshot, postgresMapping, storage(invalid)).ok, false);
         }
         const contradictory = {entities: {items: {columns: {id: {identity: "byDefault", defaultExpression: "1"}}}}};

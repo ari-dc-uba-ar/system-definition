@@ -334,7 +334,7 @@ export function projectSchema(
                 identity: columnIdentity(storage.schema, entityName, fieldName),
                 type: typeCopy,
                 nullable: field.nullable,
-                defaultExpression: null,
+                defaultExpression: attrs?.defaultExpression ?? null,
                 identityDefinition: attrs?.identity === "always" ? "a" : attrs?.identity === "byDefault" ? "d" : null,
                 generatedDefinition: null,
             });

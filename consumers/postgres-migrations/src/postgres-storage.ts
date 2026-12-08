@@ -2,11 +2,13 @@ import {childPath, exactOptionalKeys, isPlainObject, problem, toJsonValue, type 
 import type {PgObjectInfo, PgTypeRepresentation} from "./pg-schema";
 import {isPgStoredIdentifier} from "./pg-sql";
 import {isPgNonEmptyText} from "./pg-text";
+import {readSingleSqlStatement} from "./sql-resource";
 
 export type PostgresIdentityMode = "byDefault" | "always";
 export type PostgresColumnStorageDef = {
     typeModifiers?: readonly number[] | null;
     identity?: PostgresIdentityMode | null;
+    defaultExpression?: string | null;
 };
 type ConstraintTiming = Pick<Extract<PgObjectInfo, {kind: "constraint"}>, "deferrable" | "initiallyDeferred">;
 export type PostgresKeyStorageDef = Partial<ConstraintTiming> & {name?: string | null};
@@ -27,6 +29,7 @@ export type PostgresStorageDef<TSnapshot extends Pick<SystemSnapshotInfo, "entit
 export type PostgresColumnStorageInfo = {
     typeModifiers: readonly number[] | null;
     identity: PostgresIdentityMode | null;
+    defaultExpression?: string;
 };
 export type PostgresStorageInfo = {
     entities: Readonly<Record<string, {
@@ -68,8 +71,38 @@ function typeModifiers(value: unknown, type: PgTypeRepresentation, path: string)
     return {ok: true, value: type.name === "numeric" ? [precision, scale] : numbers};
 }
 
+const columnClauseWords = new Set(["check", "collate", "constraint", "default", "generated", "primary", "references", "unique"]);
+
+function isColumnDefaultExpression(value: unknown): value is string {
+    if (!isPgNonEmptyText(value) || !value.trim()) return false;
+    const wrapped = "SELECT (" + value + ")";
+    const parsed = readSingleSqlStatement(wrapped);
+    if (!parsed.ok || parsed.value.text !== wrapped) return false;
+    const tokens = parsed.value.tokens;
+    if (tokens.length < 4 || tokens.at(-1)?.kind !== "symbol" || tokens.at(-1)?.text !== ")") return false;
+    // The default is inserted into DDL as an expression. Keep commas and
+    // column/table clauses from escaping it. SQL semantics are checked by PostgreSQL.
+    const close: string[] = [];
+    for (let i = 2; i < tokens.length - 1; i++) {
+        const token = tokens[i]!;
+        if (token.kind === "symbol") {
+            if (token.text === "(" || token.text === "[") close.push(token.text === "(" ? ")" : "]");
+            else if (token.text === ")" || token.text === "]") {
+                if (close.pop() !== token.text) return false;
+            } else if (token.text === "," && close.length === 0) return false;
+        }
+        if (token.kind === "word" && close.length === 0) {
+            if (columnClauseWords.has(token.text)) return false;
+            const previous = tokens[i - 1];
+            if (token.text === "null" && previous?.kind === "word" && previous.text === "not"
+                && !(tokens[i - 2]?.kind === "word" && tokens[i - 2]?.text === "is")) return false;
+        }
+    }
+    return close.length === 0;
+}
+
 function decodeColumn(value: unknown, type: PgTypeRepresentation, nullable: boolean, path: string): ValidationResult<PostgresColumnStorageInfo> {
-    const object = objectKeys(value, ["typeModifiers", "identity"], path);
+    const object = objectKeys(value, ["typeModifiers", "identity", "defaultExpression"], path);
     if (!object.ok) return object;
     const modifiers = typeModifiers(object.value.typeModifiers, type, childPath(path, "typeModifiers"));
     if (!modifiers.ok) return modifiers;
@@ -78,7 +111,13 @@ function decodeColumn(value: unknown, type: PgTypeRepresentation, nullable: bool
     if (identity !== null && (nullable || type.schema !== "pg_catalog" || !["int2", "int4", "int8"].includes(type.name))) {
         return invalid(path, "An identity requires a non-nullable integer column");
     }
-    return {ok: true, value: {typeModifiers: modifiers.value, identity}};
+    const defaultExpression = object.value.defaultExpression ?? null;
+    const column: PostgresColumnStorageInfo = {typeModifiers: modifiers.value, identity};
+    if (defaultExpression === null) return {ok: true, value: column};
+    if (identity !== null || !isColumnDefaultExpression(defaultExpression)) {
+        return invalid(childPath(path, "defaultExpression"), "Expected one SQL default expression on a non-identity column");
+    }
+    return {ok: true, value: {...column, defaultExpression}};
 }
 
 function decodePrimaryKey(value: unknown, path: string): ValidationResult<{name: string} | null> {
